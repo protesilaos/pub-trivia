@@ -35,6 +35,7 @@
 ;; Angst.
 
 ;;; Code:
+
 (defgroup pub-trivia nil
   "Pub trivia with multiple choice answers."
   :group 'convenience)
@@ -42,6 +43,18 @@
 (defvar-local pub-trivia-all-question-data nil)
 (defvar-local pub-trivia-specific-question-data nil)
 (defvar-local pub-trivia-score nil)
+(defvar-local pub-trivia-results nil
+  "List of result plists collected during the quiz.
+Each element has the form:
+  ( :question STRING
+    :choices LIST-OF-STRINGS
+    :choice-number INTEGER
+    :answer-number INTEGER )")
+
+(defcustom pub-trivia-answer-wait-seconds 0.1
+  "Seconds to display the highlighted answer before moving to the next question."
+  :type 'number
+  :package-version '(pub-trivia . "0.1.0"))
 
 (defface pub-trivia-category
   '((t :inherit shadow :height 1.5))
@@ -60,6 +73,10 @@ etc.")
 (defface pub-trivia-correct-answer
   '((t :inherit success))
   "Face for the correct answer.")
+
+(defface pub-trivia-wrong-answer
+  '((t :inherit error))
+  "Face for a wrong answer.")
 
 (defface pub-trivia-results-message
   '((t :height 2.0))
@@ -374,25 +391,57 @@ describing the data.  While DATA is a plist of the form:
        :answer 1)))
   "Questions and answers about mechanical keyboards.")
 
-;; TODO 2026-11-11: I want to change this approach.  It should be
-;; pushing to a list.  At the end, the score/results buffer, reads
-;; this list and inserts in the buffer.
-(defun pub-trivia-validate-answer (choice-number choice-text answer-number answer-text question-text)
-  (if (= choice-number answer-number)
-      (progn
-        (push t pub-trivia-score)
-        ;; TODO 2026-11-11: Follow this up with the question.
-        (message
-         "CORRECT! You answered correctly with `%s'\nto the question `%s'"
-         (propertize answer-text 'face 'pub-trivia-correct-answer)
-         (propertize question-text 'face 'pub-trivia-choice)))
-    ;; TODO 2026-11-11: Maybe have a user option to opt-in to showing the answer.
-    (push nil pub-trivia-score)
-    (message
-     ;; "WRONG! The answer is: %s\nYour choice is: %s"
-     ;; (propertize answer-text 'face 'pub-trivia-correct-answer)
-     "WRONG! Your choice is: %s"
-     (propertize choice-text 'face 'pub-trivia-choice))))
+(defun pub-trivia-validate-answer (choice-number answer-number)
+  "Return non-nil if the answer is correct and collect the results.
+CHOICE-NUMBER is the index of the user's selection.  ANSWER-NUMBER is
+the index of the correct answer.  Both are zero-based.
+
+Add to `pub-trivia-score' and `pub-trivia-results'."
+  (let* ((correct (= choice-number answer-number))
+         (result (list :question    (plist-get pub-trivia-specific-question-data :question)
+                       :choices     (plist-get pub-trivia-specific-question-data :choices)
+                       :choice-number choice-number
+                       :answer-number answer-number)))
+    (push correct pub-trivia-score)
+    (push result pub-trivia-results)
+    correct))
+
+(defun pub-trivia--get-face (selected correct)
+  "Return the appropriate face depending on SELECTED and CORRECT."
+  (cond
+   ((and selected correct)
+    'pub-trivia-correct-answer)
+   (selected
+    'pub-trivia-wrong-answer)
+   (t
+    'pub-trivia-choice)))
+
+(defun pub-trivia--redisplay-with-highlight (choice-number answer-number)
+  "Temporarily highlight the CHOICE-NUMBER.
+If CHOICE-NUMBER is the ANSWER-NUMBER, then `pub-trivia-correct-answer'
+else `pub-trivia-wrong-answer'."
+  (let* ((data pub-trivia-specific-question-data)
+         (category (plist-get data :category))
+         (question (plist-get data :question))
+         (choices (plist-get data :choices))
+         (correct (= choice-number answer-number))
+         (buffer (get-buffer "*pub-trivia*")))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (propertize category 'face 'pub-trivia-category))
+        (insert "\n")
+        (insert (propertize question 'face 'pub-trivia-question))
+        (insert "\n\n")
+        (let ((number 0))
+          (dolist (choice choices)
+            (let* ((selected (= number choice-number))
+                   (face (pub-trivia--get-face selected correct)))
+              (insert (format "%s. %s"
+                              (+ number 1)
+                              (propertize choice 'face face)))
+              (insert "\n"))
+            (setq number (+ number 1))))))))
 
 (defun pub-trivia-pick-next-question ()
   "Pick the next question among `pub-trivia-all-question-data'."
@@ -401,7 +450,7 @@ describing the data.  While DATA is a plist of the form:
       (progn
         (setq-local pub-trivia-all-question-data (delete question pub-trivia-all-question-data))
         (pub-trivia--prepare-quiz-buffer question pub-trivia-all-question-data))
-    (pub-trivia--prepare-results-buffer pub-trivia-score)
+    (pub-trivia--prepare-results-buffer pub-trivia-score pub-trivia-results)
     (kill-buffer (get-buffer "*pub-trivia*"))))
 
 (defmacro pub-trivia-define-choice-command (number)
@@ -412,20 +461,23 @@ describing the data.  While DATA is a plist of the form:
      (if-let* ((data pub-trivia-specific-question-data)
                (choices (plist-get data :choices))
                (choice-number ,(- number 1))
-               (choice-text (nth choice-number choices))
-               (answer-number (- (plist-get data :answer) 1))
-               (answer-text (nth answer-number choices))
-               (question-text (plist-get data :question)))
-         (progn
-           (pub-trivia-validate-answer choice-number choice-text answer-number answer-text question-text)
-           (pub-trivia-pick-next-question))
+               (answer-number (- (plist-get data :answer) 1)))
+         (let ((buffer (current-buffer)))
+           (pub-trivia-validate-answer choice-number answer-number)
+           (pub-trivia--redisplay-with-highlight choice-number answer-number)
+           (setq-local pub-trivia-specific-question-data nil)
+           (run-with-timer pub-trivia-answer-wait-seconds nil
+                           (lambda ()
+                             (when (buffer-live-p buffer)
+                               (with-current-buffer buffer
+                                 (pub-trivia-pick-next-question))))))
        (error "The data is wrong: `%S'" pub-trivia-specific-question-data))))
 
 (pub-trivia-define-choice-command 1)
 (pub-trivia-define-choice-command 2)
 (pub-trivia-define-choice-command 3)
 (pub-trivia-define-choice-command 4)
-    
+
 (defvar pub-trivia-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "1") #'pub-trivia-choose-1)
@@ -466,11 +518,11 @@ documented therein."
   (let* ((buffer (get-buffer-create "*pub-trivia*"))
          (category (plist-get question-data :category))
          (question (plist-get question-data :question))
-         (choices (plist-get question-data :choices))
-         (answer (plist-get question-data :answer)))
+         (choices (plist-get question-data :choices)))
     (with-current-buffer buffer
       (unless (eq major-mode 'pub-trivia-mode)
         (setq-local pub-trivia-score nil)
+        (setq-local pub-trivia-results nil)
         (pub-trivia-mode))
       (unless pub-trivia-all-question-data
         (setq-local pub-trivia-all-question-data all-data))
@@ -490,33 +542,55 @@ documented therein."
             (setq number (+ number 1)))
           (setq-local pub-trivia-specific-question-data question-data))))
     (display-buffer buffer pub-trivia-display-buffer-action-alist)))
-;; TODO 2026-11-11: I want to also get the percentage of this.  Then
-;; the results buffer can give a funny message.
+
 (defun pub-trivia--calculate-score (score)
   "Calculate the SCORE.
-SCORE is a list of nil and non-nil values, representing the users false
-and correct choices, respectively."
-  (let* ((total-length (length score))
-         (correct (seq-filter #'identity score))
-         (correct-length (length correct)))
-    (format "%s/%s" correct-length total-length)))
+SCORE is a list of nil and non-nil values, representing the user's false
+and correct choices, respectively.
 
-(defun pub-trivia--prepare-results-buffer (score)
-  (let ((buffer (get-buffer-create "*pub-trivia-results*"))
-        (formatted-score (pub-trivia--calculate-score score)))
+Return a plist with :ratio and :percentage."
+  (let* ((total (length score))
+         (number-of-correct (length (seq-filter #'identity score)))
+         (percentage (if (zerop total)
+                         0
+                       (round (* 100.0 (/ (float number-of-correct) total))))))
+    (list :ratio (format "%s/%s" number-of-correct total) :percentage percentage)))
+
+(defun pub-trivia--prepare-results-buffer (score results)
+  "Prepare and display the results buffer.
+SCORE is the list of nil and non-nil values representing the user's
+false and correct choices, respectively.  RESULTS is the list of result
+plists collected by `pub-trivia-validate-answer'."
+  (let* ((buffer (get-buffer-create "*pub-trivia-results*"))
+         (calculated (pub-trivia--calculate-score score))
+         (ratio (plist-get calculated :ratio))
+         (percentage (plist-get calculated :percentage)))
     (with-current-buffer buffer
       (unless (eq major-mode 'pub-trivia-mode)
         (pub-trivia-mode))
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert (format
-                 (propertize "Your score is %s" 'face 'pub-trivia-results-message)
-                 (propertize formatted-score 'face 'pub-trivia-results-score)))
+                 (propertize "Your score is %s (%s%%)" 'face 'pub-trivia-results-message)
+                 (propertize ratio 'face 'pub-trivia-results-score)
+                 (propertize (number-to-string percentage) 'face 'pub-trivia-results-score)))
         (insert "\n\n")
-        ;; TODO 2026-11-11: Once I have `pub-trivia--calculate-score'
-        ;; with the percentage, I want to use a `pcase' here to return
-        ;; the appropriate message, such as "Prot believes in you".
-        ))
+        (dolist (result (reverse results))
+          (let* ((question (plist-get result :question))
+                 (choices (plist-get result :choices))
+                 (choice-number (plist-get result :choice-number))
+                 (answer-number (plist-get result :answer-number))
+                 (correct (= choice-number answer-number)))
+            (insert (propertize question 'face 'pub-trivia-question))
+            (insert "\n")
+            (let ((number 0))
+              (dolist (choice choices)
+                (let* ((selected (= number choice-number))
+                       (face (pub-trivia--get-face selected correct)))
+                  (insert (format "%s. %s" (1+ number) (propertize choice 'face face)))
+                  (insert "\n"))
+                (setq number (+ number 1))))
+            (insert "\n")))))
     (display-buffer buffer pub-trivia-display-buffer-action-alist)))
 
 (defvar pub-trivia-number-of-questions-prompt-history nil
@@ -528,7 +602,7 @@ and correct choices, respectively."
     (completing-read
      (format-prompt "Number of questions?" default)
      '("5" "10" "15" "20")
-     nil t nil 'pub-trivia-number-of-questions-prompt-history default)))
+     nil nil nil 'pub-trivia-number-of-questions-prompt-history default)))
 
 ;; Copy of `denote-sort-random'.
 (defun pub-trivia-sort-random (elements)
@@ -544,10 +618,13 @@ and correct choices, respectively."
 
 (defun pub-trivia-get-questions (number-of-questions)
   "Return list with NUMBER-OF-QUESTIONS from `pub-trivia-data-lists'."
-  ;; (setq number-of-questions (- number-of-questions 1))
+  (setq number-of-questions (- number-of-questions 1))
   (let* ((all-questions-choices (apply #'append (mapcar #'symbol-value pub-trivia-data-lists)))
-         (all-sorted (pub-trivia-sort-random all-questions-choices)))
-    (seq-take all-sorted number-of-questions)))
+         (all-sorted (pub-trivia-sort-random all-questions-choices))
+         (result nil))
+    (while (length< result number-of-questions)
+      (push (pop all-sorted) result))
+    result))
 
 ;;;###autoload
 (defun pub-trivia (number-of-questions)
