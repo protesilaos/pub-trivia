@@ -618,7 +618,6 @@ plists collected by `pub-trivia-validate-answer'."
 
 (defun pub-trivia-get-questions (number-of-questions)
   "Return list with NUMBER-OF-QUESTIONS from `pub-trivia-data-lists'."
-  (setq number-of-questions (- number-of-questions 1))
   (let* ((all-questions-choices (apply #'append (mapcar #'symbol-value pub-trivia-data-lists)))
          (all-sorted (pub-trivia-sort-random all-questions-choices))
          (result nil))
@@ -636,8 +635,9 @@ plists collected by `pub-trivia-validate-answer'."
         number
       (error "Pick a number"))))
   (if-let* ((all-questions-choices (pub-trivia-get-questions number-of-questions))
-            (initial-question (seq-random-elt all-questions-choices)))
-      (pub-trivia--prepare-quiz-buffer initial-question all-questions-choices)
+            (initial-question (seq-random-elt all-questions-choices))
+            (all-minus-initial (delete initial-question all-questions-choices)))
+      (pub-trivia--prepare-quiz-buffer initial-question all-minus-initial)
     (error "Could not get questions from `pub-trivia-data-lists'")))
 
 (provide 'pub-trivia)
